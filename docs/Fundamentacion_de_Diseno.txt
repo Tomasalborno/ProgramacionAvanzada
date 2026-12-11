@@ -1,0 +1,480 @@
+FUNDAMENTACIÓN DE DISEÑO
+Sistema de E-Commerce
+
+Escuela Superior de Arte Multimedial Leonardo da Vinci
+Carrera:     Analista de Sistemas
+Asignatura:  Programación Avanzada
+Examen:      Final Integrador - Año lectivo 2026
+Docente:     Emmanuel Bruno
+Alumno:      Tomás Albornoz
+
+1. OBJETIVO Y ALCANCE
+=====================
+
+Se desarrolló una plataforma de comercio electrónico en Java 17 con Maven, operada por un
+menú interactivo de consola y con persistencia en SQLite. El sistema modela el ciclo
+completo de una compra: catálogo, carrito, pago, orden, envío, seguimiento y post-venta
+(reclamos, devoluciones y calificaciones), más reportes de gestión.
+
+El enunciado advierte que no se aceptan proyectos que sean solo un conjunto de CRUDs
+independientes. Por eso el eje del diseño no son las tablas sino el proceso de negocio: el
+valor está en las reglas que conectan los módulos (por ejemplo, que un pago rechazado no
+deje rastros, que una cancelación devuelva el stock y reembolse el pago, o que un envío y su
+orden nunca queden en estados contradictorios).
+
+Este documento explica las decisiones tomadas, las alternativas que se descartaron y los
+límites del trabajo. El detalle de uso, el menú y las reglas está en el README.md.
+
+
+2. ARQUITECTURA EN CAPAS
+========================
+
+El sistema se organiza en capas con una regla de dependencia en un solo sentido:
+
+  - ui: la consola y los menús. Leen datos validados y muestran resultados. No contienen
+    reglas de negocio.
+  - facade y service: las reglas de negocio, el control de permisos, las validaciones que
+    cruzan entidades y la coordinación de transacciones.
+  - dao: interfaces de acceso a datos, la fábrica de DAOs y el gestor de transacciones. Las
+    implementaciones SQLite viven en dao/sqlite.
+  - model: las entidades con sus invariantes, los enums con comportamiento y las máquinas de
+    estado.
+  - util: servicios transversales (Validador, Autorizacion, PasswordUtil, ConexionDB,
+    Redondeo).
+
+La decisión central es que los servicios dependen de las interfaces DAO y nunca de SQLite.
+Esto tiene dos consecuencias concretas: (a) cambiar la tecnología de persistencia solo exige
+escribir otra DAOFactory, sin tocar la lógica; y (b) toda la lógica pudo probarse con DAOs
+en memoria, sin base de datos. Las 289 verificaciones automáticas de los servicios se
+ejecutan de ese modo, y es la evidencia práctica de que el desacoplamiento funciona.
+
+El armado de las dependencias se concentra en un único lugar, la clase Servicios (raíz de
+composición), que recibe la DAOFactory y construye todos los servicios. Así ninguna otra
+clase decide qué implementación concreta se usa.
+
+
+3. MODELO DE DOMINIO Y PROGRAMACIÓN ORIENTADA A OBJETOS
+=======================================================
+
+
+3.1 Abstracción, herencia y polimorfismo
+----------------------------------------
+
+Producto es una clase abstracta que concentra lo común (código único, nombre, descripción,
+precio, categoría, stock, peso, estado y descuento) y declara lo que cada tipo resuelve a su
+manera: calcularPrecioFinal(), getTipo() y el detalle que muestra. Las tres subclases
+exigidas especializan el cálculo:
+
+  - ProductoFisico: precio con descuento más IVA (21 %). Tiene dimensiones, requiere envío y
+    controla stock.
+  - ProductoImportado: precio con descuento, más arancel de importación, más IVA. Guarda
+    país de origen y arancel.
+  - ProductoDigital: precio con descuento más IVA. No tiene stock ni envío y su
+    disponibilidad solo depende de que esté activo.
+
+El polimorfismo se aplica en más puntos que el cálculo del precio. validarDisponibilidad()
+se redefine en el producto digital. Los métodos controlaStock() y requiereEnvio() permiten
+que los servicios pregunten al objeto qué comportamiento le corresponde en lugar de
+verificar su clase con instanceof. Los enums también tienen comportamiento propio: TipoEnvio
+calcula su costo, EstadoOrden define sus transiciones válidas y Rol responde si posee un
+permiso.
+
+Ni el modelo ni los servicios ni los menús consultan el tipo concreto de un producto con
+instanceof. El único lugar donde se distingue el tipo es SqliteProductoDAO, al convertir
+cada producto en columnas, y es deliberado: la capa de persistencia es la frontera donde sí
+es legítimo conocerlo. (Los demás instanceof del código fuente no tienen que ver con el
+dominio: sirven para enlazar parámetros SQL numéricos o de texto.)
+
+
+3.2 Encapsulamiento
+-------------------
+
+  - Los atributos son privados y las invariantes se garantizan en los constructores y en los
+    setters mediante el Validador (no vacíos, precios mayores a cero, stock no negativo,
+    formato de email, porcentajes entre 0 y 100). Un objeto inválido no puede llegar a
+    existir.
+  - Cada entidad persistente tiene dos constructores: uno de alta, que valida, y uno de
+    reconstrucción, que recibe datos ya guardados. Así la lectura desde la base no repite
+    validaciones ni obliga a abrir setters públicos.
+  - Las colecciones se devuelven como copias o vistas no modificables (por ejemplo, los
+    ítems de una orden), para que nadie las altere desde afuera.
+  - Cambios con reglas propias (stock, estado de una orden) se hacen mediante métodos del
+    dominio, no con setters libres: Producto.setStock mantiene coherente el estado
+    SIN_STOCK/ACTIVO y Orden.cambiarEstado valida la transición y sincroniza el envío y el
+    pago.
+
+
+3.3 Datos históricos inmutables
+-------------------------------
+
+ItemOrden, CambioEstado y DatosEnvio son registros (records) de Java: inmutables por
+definición. ItemOrden guarda una foto del producto (código, nombre y precio) al momento de
+la compra. Así, si después se modifica el precio o se elimina un producto, las órdenes
+históricas no cambian.
+
+
+3.4 Interfaces
+--------------
+
+Se implementaron cinco interfaces del dominio (el mínimo exigido era tres), cada una con un
+motivo concreto:
+
+  - ProcesadorPago: contrato de la estrategia de pago, con la firma exacta del enunciado
+    (boolean procesarPago(double monto)).
+  - Mostrable: toda entidad puede describirse a sí misma (mostrarInformacion()).
+  - Calculable: define calcularPrecioFinal() para los productos.
+  - Descontable: aplicarDescuento() y getDescuento(); separa la capacidad de recibir
+    descuentos.
+  - Enviable: costo y demora de un tipo de envío; la implementa el enum TipoEnvio.
+
+Además se definieron interfaces de infraestructura: una interfaz DAO por entidad, DAOFactory
+y TransaccionManager.
+
+
+4. PATRONES DE DISEÑO
+=====================
+
+
+4.1 DAO (obligatorio)
+---------------------
+
+Problema: evitar que la lógica de negocio dependa de SQL o de una tecnología. Solución: una
+interfaz por entidad (UsuarioDAO, ProductoDAO, OrdenDAO, etc.) con las operaciones del
+enunciado (guardar, buscarPorId, obtenerTodos, actualizar, eliminar) más consultas
+específicas. Los DAO devuelven null cuando no encuentran algo, como en el ejemplo del
+enunciado, y la capa de servicios es la que lanza la excepción de negocio. Los errores
+técnicos de SQL se envuelven en PersistenciaException, que es no verificada para no
+contaminar las firmas.
+
+Dos decisiones de detalle: el historial de movimientos de stock no ofrece actualizar ni
+eliminar (un registro de auditoría debe ser inmutable), y los DAO que arman objetos
+compuestos leen primero todas las filas y recién después cargan los objetos relacionados,
+para no anidar consultas abiertas sobre la misma conexión.
+
+
+4.2 Abstract Factory para los DAOs (obligatorio)
+------------------------------------------------
+
+DAOFactory declara cómo crear toda la familia de DAOs; SqliteDAOFactory es la
+implementación. El enunciado usa como ejemplo una JsonDAOFactory pero lista SQLite como
+implementación válida, que fue la elegida. Se usó Abstract Factory (y no Factory Method)
+porque lo que se crea es una familia de objetos relacionados que deben ser coherentes entre
+sí y compartir la misma conexión.
+
+
+4.3 Strategy para los pagos (obligatorio)
+-----------------------------------------
+
+Problema: cinco medios de pago con reglas distintas, y el enunciado prohíbe resolverlo con
+if (tipoPago.equals(...)). Solución: cada medio es una clase que implementa ProcesadorPago
+con su propia lógica: PagoTarjetaCredito, PagoTarjetaDebito, PagoTransferencia,
+PagoBilleteraVirtual y PagoContraEntrega. Las dos tarjetas comparten la validación (16
+dígitos y algoritmo de Luhn) mediante una clase intermedia, y cada una aporta su tope de
+monto.
+
+La interfaz ProcesadorPago se dejó exactamente como la pide el enunciado. Las políticas
+adicionales (con qué estado se registra el pago, si el pedido se libera de inmediato o
+espera confirmación, qué tipos de envío admite) están en una clase base, ProcesadorPagoBase,
+que cada estrategia puede redefinir. Por ejemplo, la transferencia se acepta pero queda
+pendiente hasta que un operador confirme el depósito, y el pago contra entrega no admite
+envío internacional.
+
+Para elegir la estrategia sin if ni switch se usa ProcesadorPagoFactory, un registro
+(EnumMap) que asocia cada medio con su constructor. Agregar un medio de pago nuevo exige una
+clase y una línea en el registro, sin modificar el checkout.
+
+
+4.4 Builder
+-----------
+
+OrdenBuilder arma la orden paso a paso (cliente, ítems tomados del carrito, datos de envío),
+calcula el costo de envío según el peso de los productos físicos y valida todo en build().
+Se prefirió a un constructor con muchos parámetros porque la orden se compone de partes
+opcionales (una compra solo digital no tiene envío) y porque concentra las validaciones
+previas al cobro.
+
+
+4.5 Facade
+----------
+
+CheckoutFacade expone una sola operación, finalizarCompra(), que coordina carrito,
+estrategia de pago, builder, orden, inventario y envío. La interfaz de usuario no necesita
+conocer esos pasos y las reglas del proceso quedan en un único lugar.
+
+
+4.6 Singleton
+-------------
+
+ConexionDB mantiene una única conexión a SQLite para toda la aplicación, habilita las claves
+foráneas y crea el esquema al iniciar. Es la opción natural para SQLite (una base en
+archivo, un solo proceso). Se agregó un método cerrar() que reinicia la instancia, necesario
+para probar la persistencia cerrando y reabriendo la base.
+
+
+4.7 Template Method
+-------------------
+
+MenuBase define el esqueleto común de todos los submenús (mostrar opciones, leer la
+elección, ejecutar, capturar errores) y cada menú concreto solo declara su título y sus
+opciones. Así el manejo de errores es idéntico en todo el sistema: un error de negocio se
+muestra como mensaje y el programa sigue funcionando.
+
+
+4.8 Máquinas de estado en enums
+-------------------------------
+
+EstadoOrden, EstadoReclamo y EstadoDevolucion definen en el propio enum qué transiciones son
+válidas. No se usó el patrón State de GoF (una clase por estado) porque los estados de este
+sistema difieren en las transiciones permitidas, no en comportamiento complejo; un enum con
+la tabla de transiciones es más simple, más fácil de leer y cumple el mismo objetivo:
+impedir saltos inválidos como pasar de PAGADA a ENTREGADA con un envío físico pendiente.
+
+
+4.9 Patrones no implementados
+-----------------------------
+
+No se implementaron Observer ni Decorator, que el enunciado propone como puntos adicionales.
+Se priorizó que los patrones obligatorios y los extras elegidos (Builder, Facade, Singleton)
+estuvieran bien integrados al proceso de negocio, antes que sumar patrones sin una necesidad
+real. Ambos encajarían sin reestructurar: un Observer sobre Orden.cambiarEstado para
+notificar al cliente cada cambio de estado, y un Decorator sobre el cálculo del precio para
+apilar promociones (descuento por volumen, cupones) sin modificar las clases de producto.
+
+
+5. PERSISTENCIA
+===============
+
+  - Motor: SQLite, por ser una base en un único archivo, sin servidor ni instalación, y
+    estar contemplada como implementación válida en el enunciado.
+  - Esquema: 14 tablas definidas en schema.sql (usuarios, categorias, productos,
+    movimientos_stock, carritos, items_carrito, ordenes, items_orden, pagos, envios,
+    historial_estados, reclamos, devoluciones y calificaciones). Se aplica con CREATE TABLE
+    IF NOT EXISTS al iniciar, por lo que el sistema arranca solo, sin pasos manuales.
+  - Herencia de productos: se mapeó a una única tabla con una columna discriminadora (tipo)
+    y columnas específicas que admiten nulos. Se descartó una tabla por subclase porque
+    agrega uniones sin beneficio con solo tres tipos y pocos atributos propios.
+  - La orden como agregado: la orden, sus ítems, su pago, su envío y su historial de estados
+    se guardan y se recuperan juntos. El envío y el pago no tienen sentido sin la orden, y
+    el agregado evita estados parciales.
+  - Foto histórica: items_orden no tiene clave foránea hacia productos, a propósito:
+    conserva código, nombre y precio aunque el producto cambie o desaparezca.
+  - Segunda barrera de integridad: además de las validaciones en Java, la base impone UNIQUE
+    (email, código de producto y nombre de categoría sin distinguir mayúsculas), CHECK
+    (precio mayor a cero, stock no negativo, puntaje entre 1 y 5, cantidades positivas) y
+    claves foráneas, con borrado en cascada donde corresponde (por ejemplo, los ítems de un
+    carrito).
+  - Transacciones: TransaccionManager ejecuta un conjunto de operaciones como una unidad. Si
+    ya hay una transacción abierta, la operación se une a ella, lo que permite que el
+    checkout agrupe operaciones de otros servicios (descuento de stock, guardado de la
+    orden, vaciado del carrito).
+  - Los datos sensibles se guardan de forma segura: las contraseñas con hash y los números
+    de tarjeta solo enmascarados.
+
+
+6. REGLAS DE NEGOCIO Y FLUJO DE COMPRA
+======================================
+
+
+6.1 Orden de operaciones del checkout
+-------------------------------------
+
+El orden de los pasos es una decisión de diseño explícita:
+
+  - 1) Verificar permiso, carrito no vacío y stock vigente de cada producto.
+  - 2) Elegir la estrategia de pago.
+  - 3) Construir y validar la orden (datos de envío, costos) antes de cobrar.
+  - 4) Cobrar. Si el pago se rechaza, se lanza PagoRechazadoException y no se modificó nada:
+    no hay orden, el stock está intacto y el carrito se conserva para reintentar.
+  - 5) Dentro de una transacción: guardar la orden, descontar el stock (con su movimiento en
+    el historial) y vaciar el carrito.
+
+Cobrar antes de persistir evita tener que deshacer efectos cuando el pago falla, que es el
+caso más frecuente. El riesgo inverso (cobro aceptado y falla posterior al guardar) está
+descripto como limitación en la sección 11.
+
+
+6.2 Inventario
+--------------
+
+  - No existe stock negativo ni ventas por encima del stock: se verifica en el carrito, en
+    el checkout y en cada egreso, y la base lo refuerza con un CHECK.
+  - El stock se reserva al generar la orden, aun cuando el pago quede pendiente
+    (transferencia). Evita vender dos veces la misma unidad mientras se espera una
+    acreditación. Si el pago se rechaza o la orden se cancela, el stock vuelve.
+  - Cada ingreso, egreso o ajuste se guarda junto con su movimiento en una sola transacción.
+    El estado SIN_STOCK lo asigna el propio sistema al llegar a cero y se revierte a ACTIVO
+    al reponer; no se puede fijar a mano.
+  - Los productos digitales no llevan control de stock: un bien descargable no se agota.
+
+
+6.3 Estados de la orden
+-----------------------
+
+El ciclo es: CREADA, PENDIENTE_PAGO, PAGADA, PREPARACION, DESPACHADA, EN_TRANSITO, ENTREGADA
+y, posteriormente, DEVUELTA. Desde CREADA, PENDIENTE_PAGO, PAGADA o PREPARACION se puede
+pasar a CANCELADA. Las órdenes de entrega digital pasan de PAGADA a ENTREGADA de inmediato,
+ya que no tienen envío.
+
+Orden.cambiarEstado concentra los efectos colaterales: sincroniza el estado del envío,
+aprueba el pago contra entrega al entregarse y reembolsa o anula el pago al cancelar o
+devolver. De este modo el envío, el pago y la orden no pueden quedar desincronizados, sin
+importar desde qué módulo se origine el cambio (operador de ventas o responsable de
+logística).
+
+
+6.4 Post-venta
+--------------
+
+  - Reclamos: ABIERTO, EN_REVISION, RESUELTO o RECHAZADO, con transiciones validadas.
+    Resolver o rechazar exige una respuesta al cliente. No se admiten dos reclamos en curso
+    sobre la misma orden ni reclamos sobre órdenes canceladas.
+  - Devoluciones: solo de productos físicos, de órdenes entregadas y dentro de 30 días. Se
+    controla por unidades: lo ya devuelto o en trámite se descuenta de lo que se puede
+    devolver. Al completarse, el producto vuelve al stock; si se devolvió todo lo
+    devolvible, la orden pasa a DEVUELTA y se reembolsa el pago.
+  - Calificaciones: puntaje de 1 a 5 con comentario opcional, solo de productos
+    efectivamente recibidos y una vez por cliente y producto.
+
+
+6.5 Reportes
+------------
+
+Los 15 reportes obligatorios están implementados en ReporteService, con criterios explícitos
+para los casos ambiguos: una venta es una orden pagada (o con contra entrega comprometido)
+que no fue cancelada ni devuelta; la recaudación suma solo pagos aprobados y descuenta las
+devoluciones parciales ya completadas; el pago contra entrega recién se contabiliza cuando
+se entrega; el reporte de productos más vendidos descuenta las unidades devueltas; y los
+envíos pendientes son los que aún no empezaron a prepararse (se informa además cuántos están
+en curso).
+
+
+7. SEGURIDAD Y PERMISOS
+=======================
+
+  - Control de acceso centralizado: la clase Autorizacion es la única que decide si un
+    usuario puede ejecutar una acción. Cada servicio la consulta antes de actuar y lanza
+    PermisoDenegadoException si el rol no alcanza, si el usuario está desactivado o si no
+    hay sesión.
+  - Los roles se modelan como un enum donde cada rol conoce su conjunto de permisos. Agregar
+    un permiso o cambiar lo que puede hacer un rol es una modificación en un solo lugar.
+  - Los servicios reciben explícitamente al usuario que actúa, en lugar de usar una sesión
+    global. Es más fácil de probar y no hay estado oculto.
+  - Privacidad entre clientes: si un cliente consulta una orden, envío, reclamo o devolución
+    de otra persona, el sistema responde igual que si no existiera, para no revelar su
+    existencia.
+  - Integridad administrativa: no se puede eliminar, desactivar ni quitar el rol al último
+    administrador activo; nadie puede desactivarse o eliminarse a sí mismo; un usuario con
+    órdenes se desactiva en lugar de eliminarse.
+  - Credenciales: las contraseñas se almacenan con hash SHA-256 y el login informa un
+    mensaje genérico (no revela si el email existe). Los números de tarjeta nunca se guardan
+    completos.
+
+
+8. MANEJO DE EXCEPCIONES
+========================
+
+Todas las excepciones de negocio heredan de EcommerceException y son verificadas, de modo
+que el compilador obliga a tratarlas. Se implementaron las 11 excepciones personalizadas
+exigidas (ProductoDuplicadoException, ProductoNoEncontradoException,
+UsuarioNoEncontradoException, StockInsuficienteException, CarritoVacioException,
+PagoRechazadoException, OrdenNoEncontradaException, EnvioNoEncontradoException,
+CategoriaNoEncontradaException, PermisoDenegadoException y DatosInvalidosException) y se
+agregaron ReclamoNoEncontradoException y DevolucionNoEncontradaException para los módulos de
+post-venta.
+
+Los duplicados de email y de categoría usan DatosInvalidosException, ya que la lista
+obligatoria no incluye una excepción específica; podrían separarse en excepciones propias
+sin afectar el resto del diseño. PersistenciaException (errores técnicos de la base) es no
+verificada y representa un problema de infraestructura, no una regla de negocio.
+
+En la interfaz, cualquier excepción se captura en un único lugar (MenuBase), se muestra como
+un mensaje claro y el programa continúa. Las lecturas de consola validan el formato
+(números, fechas, opciones dentro de rango) y vuelven a preguntar; si la entrada se corta,
+el programa termina ordenadamente.
+
+
+9. INTERFAZ DE CONSOLA
+======================
+
+  - El menú principal respeta las 13 opciones del enunciado. Todas son visibles; los
+    permisos se validan al ejecutar cada acción y, cuando piden datos, antes de pedirlos,
+    para no hacer escribir al usuario algo que no podrá hacer.
+  - Hay una pantalla de inicio con login y autorregistro de clientes (siempre con el rol
+    Cliente). Se agregó una opción para cargar datos de demostración, que exige credenciales
+    de administrador y no duplica datos si ya existen.
+  - Los menús no contienen lógica: llaman a los servicios con el usuario de la sesión. La
+    lógica de negocio está probada de forma independiente de la consola.
+
+
+10. ESTRATEGIA DE PRUEBAS
+=========================
+
+Se escribieron ejecutores de prueba propios, sin librerías externas, para que cualquiera
+pueda correrlos con Maven sin configuración adicional (migrarlos a JUnit 5 sería directo).
+Suman 289 verificaciones en seis clases: servicios de usuarios y catálogo, inventario y
+carrito, checkout y pagos, post-venta, reportes y una sesión completa del menú con teclado
+simulado.
+
+La lógica se prueba con DAOs en memoria, lo que demuestra el desacoplamiento de la
+arquitectura. Esas pruebas no ejercitan SQL: para eso existe PruebaPersistencia, que usa
+SQLite real, guarda datos de todas las entidades, cierra y reabre la base, comprueba que
+todo se recupera y verifica que una transacción fallida se revierte. Es la prueba que debe
+ejecutarse en el entorno de entrega para validar la capa de persistencia de punta a punta.
+
+
+11. SUPUESTOS Y LIMITACIONES
+============================
+
+
+Supuestos ante puntos que el enunciado no define
+------------------------------------------------
+
+  - Reclamos y devoluciones: el cliente los inicia y el Operador de Ventas los gestiona. Se
+    agregaron los permisos SOLICITAR_DEVOLUCIONES, CALIFICAR_PRODUCTOS, GESTIONAR_RECLAMOS y
+    GESTIONAR_DEVOLUCIONES.
+  - Los productos digitales no tienen stock, peso ni envío.
+  - Plazo de devolución de 30 días, IVA del 21 %, topes de monto por medio de pago y tarifas
+    de envío: son valores de ejemplo, fáciles de ajustar porque están en un solo lugar de
+    cada clase.
+  - Los estados de una devolución (SOLICITADA, APROBADA, RECHAZADA, COMPLETADA) no figuran
+    en el enunciado y se definieron para el flujo.
+
+
+Limitaciones conocidas
+----------------------
+
+  - Los pagos son una simulación; no hay integración con pasarelas reales.
+  - Si el cobro se aceptara y fallara la transacción de guardado posterior, en un sistema
+    real habría que anular el cobro (compensación). Es un caso poco probable en este
+    contexto y no está cubierto.
+  - SHA-256 sin sal es suficiente para el alcance académico, pero en producción
+    correspondería PBKDF2 o bcrypt. La contraseña se ve al tipearla en la consola.
+  - El sistema está pensado para un usuario a la vez: una conexión única y sin control de
+    concurrencia.
+  - Cuando una orden pasa a DEVUELTA, el pago se marca como reembolsado completo (incluido
+    el envío), mientras que las devoluciones parciales solo reembolsan productos. Los
+    reportes de recaudación lo tienen en cuenta contando únicamente pagos aprobados.
+  - Observer y Decorator no se implementaron (ver 4.9). Entre las colecciones sugeridas por
+    el enunciado se usaron ArrayList, HashMap, LinkedHashMap, EnumMap y EnumSet; no se
+    necesitó HashSet ni LinkedList.
+
+
+Mejoras futuras
+---------------
+
+  - Una segunda implementación de DAOFactory (por ejemplo, JSON) para demostrar el
+    intercambio de tecnología.
+  - Notificaciones con Observer y promociones con Decorator.
+  - Paginación de listados largos y un hash de contraseñas con sal.
+
+
+12. CONCLUSIÓN
+==============
+
+El diseño busca que las reglas importantes estén en un solo lugar y que el compilador y la
+base de datos ayuden a sostenerlas: la herencia y el polimorfismo resuelven las diferencias
+entre productos y medios de pago, las interfaces y la fábrica de DAOs desacoplan la lógica
+de la tecnología, los enums encapsulan los estados válidos y las transacciones garantizan
+que las operaciones compuestas no queden a medias. El resultado es un sistema que modela un
+proceso de negocio completo, en lugar de una colección de pantallas de alta, baja y
+modificación.
